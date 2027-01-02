@@ -1,6 +1,34 @@
 # Changelog
 
 
+## v0.3.5
+
+[compare changes](https://github.com/annrie/TuneR/compare/v0.3.4...v0.3.5)
+
+### 🐛 バグ修正
+
+- **deps:** Bump cookie to 0.18.4 (GHSA-8wcq-xq25-7fhm) ([9610b28](https://github.com/annrie/TuneR/commit/9610b28))
+- **player:** 🐛 鳴らし続けるとメモリが増え続ける問題を直す / Fix memory growth during continuous playback ([3e16f85](https://github.com/annrie/TuneR/commit/3e16f85))
+- **player:** 🐛 ミニプレイヤーで長く聴いたあとの一時停止から再開できない問題を直す / Fix resuming with media keys after a long mini player session ([4d8fa94](https://github.com/annrie/TuneR/commit/4d8fa94))
+
+### 📖 ドキュメント
+
+- **readme:** 📖 入れ方と初回の起動の案内を追加 / Add installation and first-launch instructions ([f33ec7f](https://github.com/annrie/TuneR/commit/f33ec7f))
+
+### 📦 ビルド
+
+- **deps:** 🔒 semver を 7.8.6 に上げ、ReDoS の指摘を解消 / Bump semver to 7.8.6 to clear a ReDoS advisory ([8ca1c60](https://github.com/annrie/TuneR/commit/8ca1c60))
+- **deps:** 🔒 vue-i18n を 11.7.3 に上げ、翻訳文の脆弱性 3 件の修正を取り込む / Bump vue-i18n to 11.7.3 to pick up three security fixes ([8b0db52](https://github.com/annrie/TuneR/commit/8b0db52))
+
+### 🧹 ビルドプロセスまたは補助ツールの変更
+
+- 🔥 使っていないビルドログ xcode.txt を削除 / Remove unused build log xcode.txt ([af3ec2b](https://github.com/annrie/TuneR/commit/af3ec2b))
+
+### ❤️ Contributors
+
+- Annrie ([@annrie](https://github.com/annrie))
+- Claude <noreply@anthropic.com>
+
 ## v0.3.4
 
 [compare changes](https://github.com/annrie/TuneR/compare/v0.3.3...v0.3.4)
