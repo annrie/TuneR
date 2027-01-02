@@ -4,20 +4,26 @@ import { fetchIcyMetadata } from '../utils/icyMetadata'
 import { markStationPlayable } from '../utils/codecSupport'
 
 let icecastPlayer: any = null
-const nativeAudio = typeof window !== 'undefined' ? new Audio() : null
+
+// 音声要素は2つ持つ。片方で再生し、もう片方は接続を張り直すときの待機に使う。
+// WebKitは終わりのないストリームの受信データを、接続が続くかぎりプロセス内に溜め込む
+// （2027-01-02 実測: 320kbpsの局で約870MB/時）。srcを外すと解放されるため、
+// 長く鳴らしているときは待機側で新しい接続を始め、鳴り始めてから入れ替える
+const audioElements = typeof window !== 'undefined' ? [new Audio(), new Audio()] : []
+// いま鳴らしている要素。入れ替えで指す先が変わる
+let nativeAudio: HTMLAudioElement | null = audioElements[0] ?? null
 
 // 再生断の診断ログ: どのイベントが発火するかで
 // CPU起因（waiting/stalled）・接続喪失（error/ended）・OS抑制（suspend）を切り分ける
-if (nativeAudio) {
+for (const el of audioElements) {
   const events = ['playing', 'waiting', 'stalled', 'suspend', 'ended', 'pause', 'error'] as const
   for (const ev of events) {
-    nativeAudio.addEventListener(ev, () => {
+    el.addEventListener(ev, () => {
+      const role = el === nativeAudio ? 'audio' : 'standby'
       const err =
-        ev === 'error' && nativeAudio.error
-          ? ` code=${nativeAudio.error.code} message=${nativeAudio.error.message}`
-          : ''
+        ev === 'error' && el.error ? ` code=${el.error.code} message=${el.error.message}` : ''
       console.info(
-        `[audio] ${ev} readyState=${nativeAudio.readyState} networkState=${nativeAudio.networkState}${err}`
+        `[${role}] ${ev} readyState=${el.readyState} networkState=${el.networkState}${err}`
       )
     })
   }
@@ -51,6 +57,48 @@ let lastMediaTime = -1
 let watchdogAttached = false
 // play() 実行中カウンタ。表示復帰時のkickが進行中の再接続と二重にならないようにする
 let playsInFlight = 0
+
+// 接続の張り直し（溜まった受信データの解放）:
+// 間隔を短くするほどメモリは抑えられるが、入れ替えのたびに音が数秒ぶん飛ぶか重なる。
+// 動作確認では VITE_STREAM_REFRESH_MS / VITE_STREAM_SETTLE_MS を付けてビルドすると短くできる
+const REFRESH_INTERVAL_MS = Number(import.meta.env.VITE_STREAM_REFRESH_MS) || 30 * 60_000
+// 接続した直後に広告を流す局があるため、待機側はしばらく消音のまま流してから入れ替える
+const REFRESH_SETTLE_MS = Number(import.meta.env.VITE_STREAM_SETTLE_MS) || 30_000
+// 待機側が鳴らなかったときに、次に試すまでの間隔
+const REFRESH_RETRY_MS = 5 * 60_000
+
+let refreshDueAt = 0
+// 待機中の接続。入れ替えるか捨てるまでのあいだだけ存在する
+let standby: {
+  el: HTMLAudioElement
+  startedAt: number
+  firstProgressAt: number | null
+  lastProgressAt: number
+  lastTime: number
+} | null = null
+
+// 待機側の再生位置を記録し、直近まで実際に前進しているかを返す
+function isStandbyFlowing(now: number, withinMs: number): boolean {
+  if (!standby) return false
+  const { el } = standby
+  if (el.currentTime > standby.lastTime) {
+    standby.lastTime = el.currentTime
+    standby.lastProgressAt = now
+    standby.firstProgressAt ??= now
+  }
+  return (
+    standby.firstProgressAt !== null &&
+    now - standby.lastProgressAt <= withinMs &&
+    !el.paused && !el.ended && !el.error
+  )
+}
+
+// 接続を切り、溜まった受信データを解放する。pause() だけでは受信が続く
+function releaseStream(el: HTMLAudioElement) {
+  el.pause()
+  el.removeAttribute('src')
+  el.load()
+}
 
 // 再接続待機中のサスペンド防止:
 // 音が止まると WebKit は非表示ウィンドウのページごとサスペンドし、バックオフの
@@ -121,7 +169,7 @@ export const usePlayerStore = defineStore('player', {
       // 並行しうるため、boolean ではなくカウンタで管理する
       playsInFlight++
       try {
-        // ライブストリームは pause で接続が切れる（サーバ側 Connection: close）ため、
+        // ライブストリームは pause() で接続を切る（srcを外す）ため、
         // 同一局の再開でも常に接続を張り直す。分岐をなくして状態の食い違いも防ぐ。
         const isNewStation = this.currentStation?.stationuuid !== station.stationuuid
         this.currentStation = station
@@ -130,6 +178,7 @@ export const usePlayerStore = defineStore('player', {
         // 旧ストリームのストール監視が後段のasync初期化中に誤発火し、
         // 新しい局への再接続を予約してしまわないよう先に止める（後で張り直す）
         this.stopStallWatchdog()
+        this.cancelStandby()
 
         // 手動再生では再接続の試行回数をリセットする（自動再接続からの呼び出しでは維持）
         if (!opts?.reconnect) {
@@ -151,15 +200,14 @@ export const usePlayerStore = defineStore('player', {
           // などの古いリソース状態が要素内に残り、再開が失敗し続けることがある
           // （「別の局に切り替えて戻すと直る」= リソースの強制入れ替えと同じ効果を
           // 1回のplay()内で再現するため、一旦srcを外してload()で確実に破棄する）
-          nativeAudio.pause()
-          nativeAudio.removeAttribute('src')
-          nativeAudio.load()
+          releaseStream(nativeAudio)
           nativeAudio.src = station.url_resolved
           nativeAudio.load()
           nativeAudio.volume = this.volume
           // 前ストリームの再生位置を基準に残すと、位置リセットのイベントが
           // 発火しない環境で新ストリームの前進を検知できなくなるため初期化する
           lastMediaTime = -1
+          refreshDueAt = Date.now() + REFRESH_INTERVAL_MS
           nativeAudio.play().catch(e => console.error('Native playback error:', e))
         }
 
@@ -228,7 +276,9 @@ export const usePlayerStore = defineStore('player', {
       this.setStreamStatus('idle')
       this.cancelReconnect()
       this.stopStallWatchdog()
-      if (nativeAudio) nativeAudio.pause()
+      this.cancelStandby()
+      // pause() だけでは接続が残り、停止中も受信データが溜まり続ける
+      if (nativeAudio) releaseStream(nativeAudio)
       if (icecastPlayer) icecastPlayer.stop()
       this.stopMetadataPolling()
       this.syncMediaSession()
@@ -275,22 +325,32 @@ export const usePlayerStore = defineStore('player', {
     attachWatchdog() {
       if (watchdogAttached || !nativeAudio) return
       watchdogAttached = true
-      nativeAudio.addEventListener('timeupdate', () => this.onStreamProgress())
-      // 'playing' は接続成立直後にデータが進まなくても発火しうるため、
-      // 復旧判定には使わずストール判定の猶予を延ばすだけにする
-      // （試行回数がリセットされ続けて give-up に到達しなくなるのを防ぐ）
-      nativeAudio.addEventListener('playing', () => {
-        lastProgressAt = Date.now()
-      })
-      nativeAudio.addEventListener('error', () => {
-        this.lastErrorCode = nativeAudio?.error?.code ?? null
-        this.onStreamBroken('error')
-      })
-      nativeAudio.addEventListener('ended', () => this.onStreamBroken('ended'))
+      for (const el of audioElements) this.attachStreamListeners(el)
       // サスペンド復帰(ウィンドウ再表示)を保険のトリガーにする。凍結中に
       // タイマーまで失われていた場合はユーザー操作由来のこのイベントが最後の砦
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') this.kickReconnectIfStalled()
+      })
+    },
+
+    // 待機側の要素で起きたことは、再生中のストリームの状態に影響させない
+    attachStreamListeners(el: HTMLAudioElement) {
+      el.addEventListener('timeupdate', () => {
+        if (el === nativeAudio) this.onStreamProgress()
+      })
+      // 'playing' は接続成立直後にデータが進まなくても発火しうるため、
+      // 復旧判定には使わずストール判定の猶予を延ばすだけにする
+      // （試行回数がリセットされ続けて give-up に到達しなくなるのを防ぐ）
+      el.addEventListener('playing', () => {
+        if (el === nativeAudio) lastProgressAt = Date.now()
+      })
+      el.addEventListener('error', () => {
+        if (el !== nativeAudio) return
+        this.lastErrorCode = el.error?.code ?? null
+        this.onStreamBroken('error')
+      })
+      el.addEventListener('ended', () => {
+        if (el === nativeAudio) this.onStreamBroken('ended')
       })
     },
 
@@ -342,11 +402,15 @@ export const usePlayerStore = defineStore('player', {
       if (!this.isPlaying || this.streamStatus === 'error') return
       if (reconnectTimer !== null) return
       console.warn(`[reconnect] stream broken (${reason})`)
-      this.scheduleReconnect()
+      // 待機側がもう鳴っていれば、無音の再接続を挟まずにそのまま引き継ぐ
+      // （新しい接続が来ると古い接続を切る局では、待機の開始自体が切断の原因になる）
+      if (isStandbyFlowing(Date.now(), STALL_CHECK_MS * 2)) this.swapToStandby()
+      else this.scheduleReconnect()
     },
 
     scheduleReconnect() {
       if (!this.currentStation) return
+      this.cancelStandby()
       if (reconnectAttempt >= RECONNECT_DELAYS_MS.length) {
         console.warn('[reconnect] giving up after max attempts')
         // pause() が streamStatus を 'idle' に戻すため、'error' は後から設定する
@@ -379,7 +443,9 @@ export const usePlayerStore = defineStore('player', {
         if (!this.isPlaying || reconnectTimer !== null) return
         if (Date.now() - lastProgressAt > STALL_TIMEOUT_MS) {
           this.onStreamBroken('stall')
+          return
         }
+        this.checkStreamRefresh()
       }, STALL_CHECK_MS)
     },
 
@@ -388,6 +454,66 @@ export const usePlayerStore = defineStore('player', {
         clearInterval(stallTimer)
         stallTimer = null
       }
+    },
+
+    // ---- 接続の張り直し ----
+
+    // ストール監視と同じタイマーから呼ばれる。タイマーを増やさず経過時刻で判定するので、
+    // 非表示ウィンドウでタイマーが間引かれても、次に動いた時点で正しく進む
+    checkStreamRefresh() {
+      if (this.streamStatus !== 'playing') return
+      const now = Date.now()
+      if (!standby) {
+        if (now >= refreshDueAt) this.startStandby()
+        return
+      }
+      // 止まりかけた接続へ切り替えないよう、今回の確認でも前進していることを条件にする
+      const flowing = isStandbyFlowing(now, 0)
+      if (now - standby.lastProgressAt > STALL_TIMEOUT_MS) {
+        // いまの再生は生きているので、そのまま続けて次の機会に回す。同時接続を制限する局では
+        // 毎回ここに来てメモリは増え続けるが、鳴っている再生を切ってまで張り直さない
+        console.warn('[refresh] standby stream did not play, keeping current stream')
+        this.cancelStandby()
+        refreshDueAt = now + REFRESH_RETRY_MS
+      } else if (flowing && now - standby.firstProgressAt! >= REFRESH_SETTLE_MS) {
+        this.swapToStandby()
+      }
+    },
+
+    startStandby() {
+      const el = audioElements.find(a => a !== nativeAudio)
+      if (!el || !this.currentStation) return
+      console.info('[refresh] starting standby stream')
+      const now = Date.now()
+      standby = { el, startedAt: now, firstProgressAt: null, lastProgressAt: now, lastTime: 0 }
+      // iOSはvolumeの書き込みを無視するため、二重に鳴らさないよう muted で黙らせる
+      el.muted = true
+      el.volume = this.volume
+      el.src = this.currentStation.url_resolved
+      el.load()
+      el.play().catch(e => console.warn('[refresh] standby playback error:', e))
+    },
+
+    swapToStandby() {
+      if (!standby || !nativeAudio) return
+      const old = nativeAudio
+      nativeAudio = standby.el
+      // 再生位置の基準を新しい要素に合わせる（古い値のままだとストールと誤判定する）
+      lastMediaTime = -1
+      lastProgressAt = Date.now()
+      refreshDueAt = standby.startedAt + REFRESH_INTERVAL_MS
+      standby = null
+      nativeAudio.muted = false
+      releaseStream(old)
+      this.syncMediaSession()
+      console.info('[refresh] switched to the new stream')
+    },
+
+    cancelStandby() {
+      if (!standby) return
+      const { el } = standby
+      standby = null
+      releaseStream(el)
     },
 
     togglePlay(station: Station) {
@@ -401,9 +527,7 @@ export const usePlayerStore = defineStore('player', {
 
     setVolume(vol: number) {
       this.volume = vol
-      if (nativeAudio) {
-        nativeAudio.volume = vol
-      }
+      for (const el of audioElements) el.volume = vol
     }
   }
 })
